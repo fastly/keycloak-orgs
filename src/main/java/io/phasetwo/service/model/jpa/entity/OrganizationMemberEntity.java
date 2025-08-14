@@ -45,7 +45,11 @@ import java.util.Objects;
   @NamedQuery(
       name = "getOrganizationMembershipsByUserId",
       query =
-          "SELECT m FROM OrganizationMemberEntity m JOIN FETCH m.organization WHERE m.userId = :userId")
+          "SELECT m FROM OrganizationMemberEntity m JOIN FETCH m.organization WHERE m.userId = :userId"),
+  @NamedQuery(
+      name = "getOrganizationMembershipsByUserFederationLink",
+      query = "SELECT m FROM OrganizationMemberEntity m INNER JOIN UserEntity u on m.user_id = u.id WHERE u.realmId = :realmId AND u.federationLink=:link"
+  )
 })
 @Table(
     name = "ORGANIZATION_MEMBER",
