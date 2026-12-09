@@ -1,6 +1,5 @@
 package io.phasetwo.service.auth.idp.discovery.extemail;
 
-import com.google.common.base.Strings;
 import io.phasetwo.service.auth.idp.PublicAPI;
 import io.phasetwo.service.auth.idp.Users;
 import io.phasetwo.service.auth.idp.discovery.spi.HomeIdpDiscoverer;
@@ -9,12 +8,13 @@ import io.phasetwo.service.model.OrganizationProvider;
 import org.jboss.logging.Logger;
 import org.keycloak.authentication.AuthenticationFlowContext;
 import org.keycloak.models.*;
+import org.keycloak.protocol.oidc.endpoints.AuthorizationEndpoint;
+import org.keycloak.sessions.AuthenticationSessionModel;
 
 import java.util.*;
 import java.util.stream.Collectors;
 
 import static io.phasetwo.service.Orgs.ORG_CONFIG_VALIDATE_IDP_KEY;
-import static io.phasetwo.service.Orgs.ORG_DOMAIN_CONFIG_KEY;
 import static io.phasetwo.service.Orgs.ORG_VALIDATION_PENDING_CONFIG_KEY;
 
 @PublicAPI(unstable = true)
@@ -22,6 +22,9 @@ public final class EmailHomeIdpDiscoverer implements HomeIdpDiscoverer {
 
     private static final Logger LOG = Logger.getLogger(EmailHomeIdpDiscoverer.class);
     private static final String EMAIL_ATTRIBUTE = "email";
+    private static final String ACCOUNT_HINT_QUERY_PARAM =
+            AuthorizationEndpoint.LOGIN_SESSION_NOTE_ADDITIONAL_REQ_PARAMS_PREFIX +
+            "account_hint";
     private final Users users;
     private final IdentityProviders identityProviders;
 
@@ -97,39 +100,105 @@ public final class EmailHomeIdpDiscoverer implements HomeIdpDiscoverer {
      * @param username Username or email
      * @returns A list of Identity Providers
      */
+    // Note(fastly):
+    //
+    // Fastly implementation of discoverHomeIdps
+    // Ported from fastly-v0.106 HomeIdpDiscoverer.
+    //
     private List<IdentityProviderModel> discoverHomeIdps(AuthenticationFlowContext context, Domain domain, UserModel user, String username) {
         final Map<String, String> linkedIdps;
 
         EmailHomeIdpDiscovererConfig config = new EmailHomeIdpDiscovererConfig(context.getAuthenticatorConfig());
         if (user == null || !config.forwardToLinkedIdp()) {
-            linkedIdps = Collections.emptyMap();
             LOG.tracef(
                     "User '%s' is not stored locally or forwarding to linked IdP is disabled. Skipping discovery of linked IdPs.",
                     username);
-        } else {
-            LOG.tracef(
-                    "Found local user '%s' and forwarding to linked IdP is enabled. Discovering linked IdPs.",
-                    username);
-            linkedIdps = context
-                    .getSession()
-                    .users()
-                    .getFederatedIdentitiesStream(context.getRealm(), user)
-                    .collect(
-                            Collectors.toMap(FederatedIdentityModel::getIdentityProvider, FederatedIdentityModel::getUserName));
+            return Collections.emptyList();
         }
 
-        // Original; lookup mechanism from https://github.com/sventorben/keycloak-home-idp-discovery
-        /*
-        List<IdentityProviderModel> enabledIdpsWithMatchingDomain = filterIdpsWithMatchingDomainFrom(enabledIdps,
-            domain,
-            config);
-        */
-        // Overidden lookup mechanism to lookup via organization domain
+        LOG.tracef(
+                "Found local user '%s' and forwarding to linked IdP is enabled. Discovering linked IdPs.",
+                username);
+        linkedIdps = context
+                .getSession()
+                .users()
+                .getFederatedIdentitiesStream(context.getRealm(), user)
+                .collect(
+                        Collectors.toMap(FederatedIdentityModel::getIdentityProvider, FederatedIdentityModel::getUserName));
+
+        // Custom Fastly lookup mechanism.
+        //
+        // 1. Get all Orgs linked to the user
+        // 2. Filter orgs based on inbound client (i.e. only return SigSci orgs for sigsci-only customers etc)
+        // 3. Filter orgs to only those with force_sso
+        // 4. Filter to only enabled IdPs
+        AuthenticationSessionModel authSession =
+                context.getAuthenticationSession();
+        String clientID = authSession.getClient().getClientId();
         OrganizationProvider orgs = context.getSession().getProvider(OrganizationProvider.class);
+        String userDefaultCID = Objects.toString(
+                user.getFirstAttribute("default_cid"),
+                "");
+
         boolean validateIdpEnabled = context.getRealm().getAttribute(ORG_CONFIG_VALIDATE_IDP_KEY, false);
-        List<IdentityProviderModel> enabledIdpsWithMatchingDomain =
-                orgs.getOrganizationsStreamForDomain(
-                                context.getRealm(), domain.toString(), config.requireVerifiedDomain())
+        List<IdentityProviderModel> enabledIdpsForUserOrgs =
+                orgs.getUserOrganizationsStream(
+                                context.getRealm(), user)
+                        .filter(o -> {
+                            boolean isFastlyCustomer = isFastlyCustomer(o);
+
+                            if (clientID.equals("sigsci-dashboard")) {
+                                return isCorp(o);
+                            }
+
+                            if (!isFastlyCustomer && !clientID.equals("manage-fastly-com")) {
+                                return isCorp(o);
+                            }
+
+                            return isFastlyCustomer && hasForceSso(o);
+                        })
+                        .sorted((o1, o2) -> {
+                            if (clientID.equals("sigsci-dashboard")) {
+                                String corp_id = o1.getFirstAttribute("corp_id");
+                                if (corp_id != null && !corp_id.isEmpty()) {
+                                    return -1;
+                                }
+                            } else {
+                                String customer_id = o1.getFirstAttribute("customer_id");
+                                if (customer_id != null && !customer_id.isEmpty()) {
+                                    return -1;
+                                }
+
+                                String organizationID = o1.getFirstAttribute("organization_id");
+                                if (organizationID != null && !organizationID.isEmpty()) {
+                                    return -1;
+                                }
+                            }
+                            return 1;
+                        })
+                        .sorted((o1, o2) -> {
+                            if (o1.getFirstAttribute("customer_id") != null && o1.getFirstAttribute("customer_id").equals(userDefaultCID)) return -1;
+                            else return 1;
+                        })
+                        .sorted((o1, o2) -> {
+                            String accountHint = authSession.getClientNote(
+                                    ACCOUNT_HINT_QUERY_PARAM
+                            );
+                            String customerID = o1.getFirstAttribute("customer_id");
+                            if (accountHint != null && !accountHint.isEmpty() &&
+                                    customerID != null && !customerID.isEmpty() &&
+                                    accountHint == customerID) {
+                                return -1;
+                            }
+
+                            String organizationID = o1.getFirstAttribute("organization_id");
+                            if (accountHint != null && !accountHint.isEmpty() &&
+                                    organizationID != null && !organizationID.isEmpty() &&
+                                    accountHint == organizationID) {
+                                return -1;
+                            }
+                            return 1;
+                        })
                         .flatMap(OrganizationModel::getIdentityProvidersStream)
                         .filter(IdentityProviderModel::isEnabled)
                         .filter(
@@ -138,47 +207,35 @@ public final class EmailHomeIdpDiscoverer implements HomeIdpDiscoverer {
                                                 || !isIdpValidationPending(idp))
                         .collect(Collectors.toList());
 
-        // If multi-idps is turned on, get a subset of that list with domain matches in the config.
-        if (io.phasetwo.service.util.IdentityProviders.isMultipleIdpsConfigEnabled(context.getRealm())) {
-            List<IdentityProviderModel> domainMatchingIdps =
-                    enabledIdpsWithMatchingDomain
-                            .stream()
-                            .filter(idp -> {
-                                String domains = idp.getConfig().get(ORG_DOMAIN_CONFIG_KEY);
-                                if (Strings.isNullOrEmpty(domains)) return false;
-                                return io.phasetwo.service.util.IdentityProviders.strListContains(domains, domain.toString());
-                            })
-                            .distinct()
-                            .collect(Collectors.toList());
-            // If there are _any_ matches, use that list. If there are none, use the original list.
-            if (!domainMatchingIdps.isEmpty()) {
-                enabledIdpsWithMatchingDomain = domainMatchingIdps;
-            }
-        }
+        List<IdentityProviderModel> homeIdps = getLinkedIdpsFrom(enabledIdpsForUserOrgs, linkedIdps);
 
-        // Prefer linked IdP with matching domain first
-        List<IdentityProviderModel> homeIdps = getLinkedIdpsFrom(enabledIdpsWithMatchingDomain, linkedIdps);
-
-        if (homeIdps.isEmpty()) {
-            if (!linkedIdps.isEmpty()) {
-                // Prefer linked and enabled IdPs without matching domain in favor of not linked IdPs with matching domain
-                // determineEnabledIdps enumerates every IdP in the realm and loads each one's config, so it is
-                // resolved here rather than up front: this is the only branch that needs it, and it is only
-                // reached when the user has linked IdPs but none of them matched the organization's domain.
-                homeIdps = getLinkedIdpsFrom(determineEnabledIdps(context), linkedIdps);
-            }
-            if (homeIdps.isEmpty()) {
-                // Fallback to not linked IdPs with matching domain (general case if user logs in for the first time)
-                homeIdps = enabledIdpsWithMatchingDomain;
-                logFoundIdps("non-linked", "matching", homeIdps, domain, username);
-            } else {
-                logFoundIdps("non-linked", "non-matching", homeIdps, domain, username);
-            }
-        } else {
-            logFoundIdps("linked", "matching", homeIdps, domain, username);
-        }
+        logFoundIdps("linked", "matching", homeIdps, domain, username);
 
         return homeIdps;
+    }
+
+    private boolean isCorp(OrganizationModel org) {
+        String corp = org.getFirstAttribute("corp_id");
+        boolean hasCorpID = corp != null && !corp.isEmpty();
+
+        return hasCorpID;
+    }
+
+    private boolean isFastlyCustomer(OrganizationModel org) {
+        String customerID = org.getFirstAttribute("customer_id");
+        boolean hasCustomerID = customerID != null && !customerID.isEmpty();
+
+        String organizationID = org.getFirstAttribute("organization_id");
+        boolean hasOrganizationID = organizationID != null && !organizationID.isEmpty();
+
+        return hasCustomerID || hasOrganizationID;
+    }
+
+    private boolean hasForceSso(OrganizationModel org) {
+        String forceSSO = org.getFirstAttribute("force_sso");
+        boolean hasForceSSO = forceSSO != null && forceSSO.equals("1");
+
+        return hasForceSSO;
     }
 
     private void logFoundIdps(String idpQualifier, String domainQualifier, List<IdentityProviderModel> homeIdps, Domain domain, String username) {
@@ -206,31 +263,6 @@ public final class EmailHomeIdpDiscoverer implements HomeIdpDiscoverer {
                 Optional.ofNullable(idp.getConfig())
                         .map(cfg -> cfg.get(ORG_VALIDATION_PENDING_CONFIG_KEY))
                         .orElse(null));
-    }
-
-//
-//    private List<IdentityProviderModel> filterIdpsWithMatchingDomainFrom(List<IdentityProviderModel> enabledIdps, Domain domain, HomeIdpDiscoveryConfig config) {
-//        String userAttributeName = config.userAttribute();
-//        List<IdentityProviderModel> idpsWithMatchingDomain = enabledIdps.stream()
-//                .filter(it -> new io.phasetwo.service.auth.idp.IdentityProviderModelConfig(it).supportsDomain(userAttributeName, domain))
-//                .collect(Collectors.toList());
-//        LOG.tracef("IdPs with matching domain '%s' for attribute '%s': %s", domain, userAttributeName,
-//                idpsWithMatchingDomain.stream().map(IdentityProviderModel::getAlias).collect(Collectors.joining(",")));
-//        return idpsWithMatchingDomain;
-//    }
-
-    /**
-     * @returns A list of all enabled idps for a realm.
-     */
-    private List<IdentityProviderModel> determineEnabledIdps(AuthenticationFlowContext context) {
-        RealmModel realm = context.getRealm();
-        List<IdentityProviderModel> enabledIdps = context.getSession().identityProviders().getAllStream()
-                .filter(IdentityProviderModel::isEnabled)
-                .collect(Collectors.toList());
-        LOG.tracef("Enabled IdPs in realm '%s': %s",
-                realm.getName(),
-                enabledIdps.stream().map(IdentityProviderModel::getAlias).collect(Collectors.joining(",")));
-        return enabledIdps;
     }
 
     @Override
