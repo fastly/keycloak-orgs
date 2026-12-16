@@ -1,6 +1,5 @@
 package io.phasetwo.service.scim.federation;
 
-import com.google.auto.service.AutoService;
 import io.phasetwo.service.model.OrganizationModel;
 import io.phasetwo.service.model.OrganizationProvider;
 import io.phasetwo.service.scim.ComponentScimConfig;
@@ -34,7 +33,7 @@ import org.keycloak.storage.UserStorageProviderFactory;
  */
 @SuppressWarnings("rawtypes")
 @JBossLog
-@AutoService(UserStorageProviderFactory.class)
+// Disabled for Fastly: keycloak-scim-server is a provided dependency not shipped in fst-keycloak.
 public class OrgScimUserStorageProviderFactory
     implements UserStorageProviderFactory<OrgScimUserStorageProvider> {
 
