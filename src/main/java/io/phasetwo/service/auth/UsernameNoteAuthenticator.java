@@ -75,7 +75,10 @@ class UsernameNoteAuthenticator extends AbstractUsernameFormAuthenticator
 
   private String setUserInContext(
       AuthenticationFlowContext context, MultivaluedMap<String, String> inputData) {
-    context.clearUser();
+    if (context.getUser() != null) {
+      context.clearUser();
+      return null;
+    }
 
     String username = inputData.getFirst(AuthenticationManager.FORM_USERNAME);
 
