@@ -108,8 +108,6 @@ final class HomeIdpDiscoveryAuthenticator extends AbstractUsernameFormAuthentica
     }
 
     private String setUserInContext(AuthenticationFlowContext context, String username) {
-        context.clearUser();
-
         username = trimToNull(username);
 
         if (username == null) {
@@ -134,6 +132,11 @@ final class HomeIdpDiscoveryAuthenticator extends AbstractUsernameFormAuthentica
         try {
             UserModel user = KeycloakModelUtils.findUserByNameOrEmail(context.getSession(), context.getRealm(),
                 username);
+            UserModel existingUser = context.getUser();
+            if (existingUser != null && (user == null || !existingUser.getId().equals(user.getId()))) {
+                context.clearUser();
+                return null;
+            }
             if (user != null) {
                 LOG.tracef("Setting user '%s' in context", user.getId());
                 context.setUser(user);
